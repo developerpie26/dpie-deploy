@@ -1,8 +1,8 @@
 # Install the `deploy` CLI from the latest GitHub release (Windows).
-#   irm https://raw.githubusercontent.com/danialzadrafiee/dpie-deploy/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/developerpie26/dpie-deploy/main/scripts/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:DPIE_REPO) { $env:DPIE_REPO } else { "danialzadrafiee/dpie-deploy" }
+$Repo = if ($env:DPIE_REPO) { $env:DPIE_REPO } else { "developerpie26/dpie-deploy" }
 $Version = if ($env:DPIE_VERSION) { $env:DPIE_VERSION } else { "latest" }
 $Url = if ($Version -eq "latest") {
   "https://github.com/$Repo/releases/latest/download/deploy-windows-x64.exe"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Install the `deploy` CLI from the latest GitHub release.
-#   curl -fsSL https://raw.githubusercontent.com/danialzadrafiee/dpie-deploy/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/developerpie26/dpie-deploy/main/scripts/install.sh | bash
 set -euo pipefail
 
-REPO="${DPIE_REPO:-danialzadrafiee/dpie-deploy}"
+REPO="${DPIE_REPO:-developerpie26/dpie-deploy}"
 VERSION="${DPIE_VERSION:-latest}"
 
 case "$(uname -s)" in

@@ -13,13 +13,13 @@ Type `deploy` in a project folder. The first run asks a few questions and saves 
 Linux / WSL / macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/danialzadrafiee/dpie-deploy/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/developerpie26/dpie-deploy/main/scripts/install.sh | bash
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/danialzadrafiee/dpie-deploy/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/developerpie26/dpie-deploy/main/scripts/install.ps1 | iex
 ```
 
 These download a standalone binary from the latest GitHub release. Node and Bun are not needed.
