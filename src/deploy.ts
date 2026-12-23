@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { loadGlobal, LOGS_DIR, saveProject, type ProjectConfig } from "./config.ts";
 import { readEnvFile } from "./env.ts";
 import * as git from "./git.ts";
-import { resolveGithubToken } from "./github.ts";
+import { accountForRepo, askTokenForRepo } from "./github.ts";
 import { checkPrerequisites, connectServer, deployToServer } from "./targets/server.ts";
 import { followVercel, prepareVercel } from "./targets/vercel.ts";
 import type { Remote } from "./ssh.ts";
@@ -26,16 +26,29 @@ export async function runDeploy(cwd: string, cfg: ProjectConfig, opts: { yes: bo
   const global = loadGlobal();
   const interactive = !opts.yes;
 
-  const { token: ghToken } = await resolveGithubToken(global, { interactive });
+  const { owner, repo } = cfg.github;
+  let account = await spin(
+    `Checking GitHub access to ${owner}/${repo}`,
+    () => accountForRepo(global, owner, repo),
+    (a) => (a ? `GitHub: using ${a.user} for ${owner}/${repo}` : `No GitHub account on this machine can push to ${owner}/${repo}`),
+  );
+  if (!account) {
+    if (!interactive) throw new DeployError(`No GitHub token can push to ${owner}/${repo}`, "Run `deploy login github` to add an account that can.");
+    account = await askTokenForRepo(global, owner, repo);
+  }
+  const ghToken = account.token;
   const env = cfg.env.enabled ? readEnvFile(cwd, cfg.env.file) : null;
 
   // 1. Target preflight (before touching git, so a broken target fails fast).
   let remote: Remote | null = null;
   let vercel: Awaited<ReturnType<typeof prepareVercel>> | null = null;
   if (cfg.target === "vercel") {
-    const { resolveVercelToken } = await import("./vercel.ts");
-    const { token } = await resolveVercelToken(global, { interactive });
-    vercel = await prepareVercel(cfg, token, env?.vars ?? null);
+    const { accountForProject, vercelAccounts } = await import("./vercel.ts");
+    const account = await accountForProject(await vercelAccounts(global, { interactive }), cfg.vercel);
+    if (!account) throw new DeployError(`This project deploys with the Vercel account ${cfg.vercel!.account}, which is not signed in`, "Run `deploy login vercel` to add it, or `deploy --edit` to pick another target.");
+    cfg.vercel = { projectName: cfg.name, ...cfg.vercel, account: account.user };
+    log.info(`Vercel: using ${account.user}`);
+    vercel = await prepareVercel(cfg, account.token, env?.vars ?? null);
     saveProject(cwd, cfg); // remember projectId
   } else {
     remote = await connectServer(cfg.server!);

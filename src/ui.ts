@@ -71,6 +71,10 @@ export const ask = {
 };
 
 export const log = {
+  message(msg: string) {
+    p.log.message(msg);
+    record(msg);
+  },
   info(msg: string) {
     p.log.info(msg);
     record(`[info] ${msg}`);

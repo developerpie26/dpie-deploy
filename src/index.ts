@@ -3,31 +3,36 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
+import { AUTH_COMMANDS, runAuth } from "./auth.ts";
 import { loadProject, LOGS_DIR, PROJECT_FILE, projectFile, saveProject } from "./config.ts";
 import { runDeploy } from "./deploy.ts";
 import { editMenu, initWizard, summary } from "./wizard.ts";
 import { ask, CancelledError, DeployError, p, pc, record } from "./ui.ts";
 
+const row = (cmd: string, text: string) => `  ${pc.cyan(cmd.padEnd(32))}${text}`;
 const HELP = `
-${pc.bold("deploy")} ${pc.dim(`v${pkg.version}`)} — detect your stack and ship it to Vercel or your own server
+${pc.bgCyan(pc.black(" deploy "))} ${pc.dim(`v${pkg.version}`)}  Detect your stack and ship it to Vercel or your own server
 
-${pc.bold("Usage")}
-  deploy              First run: set up this folder. Later runs: show saved settings, Y/n, deploy.
-  deploy -y           Deploy with saved settings, no questions (auto-commits changes)
-  deploy --edit       Change saved settings, then deploy
-  deploy --reset      Delete ${PROJECT_FILE} and set this folder up from scratch
-  deploy logs         Print the log of the last deploy of this project
-  deploy --version    Print the version
-  deploy --help       Show this help
+${pc.bold("Deploy")}
+${row("deploy", "Set up this folder the first time, then deploy")}
+${row("deploy -y", "Deploy with saved settings, no questions")}
+${row("deploy --edit", "Change saved settings, then deploy")}
+${row("deploy --reset", `Delete ${PROJECT_FILE} and set up from scratch`)}
+${row("deploy logs", "Show the log of the last deploy")}
+
+${pc.bold("Accounts")}
+${row("deploy auth", "See and manage your accounts")}
+${row("deploy auth list", "Only show them")}
+${row("deploy auth default [user]", "Choose the default account")}
+${row("deploy login [github|vercel]", "Add an account")}
+${row("deploy logout [user]", "Remove an account")}
 
 ${pc.bold("Files")}
-  ./${PROJECT_FILE}             Settings for this project
-  ~/.deploy/config.json     Tokens (GitHub, Vercel) and saved servers
-  ~/.deploy/logs/<project>/ Full log of every deploy
+${row(`./${PROJECT_FILE}`, "Settings of this project")}
+${row("~/.deploy/config.json", "Accounts and saved servers")}
+${row("~/.deploy/logs/<project>/", "Full log of every deploy")}
 
-${pc.bold("Targets")}
-  Vercel   Commits, pushes to GitHub; Vercel builds from GitHub. Build log is streamed here.
-  Server   Commits, pushes to GitHub; the server pulls, builds and restarts (pm2 / docker / compose).
+${pc.dim("deploy --version, deploy --help")}
 `;
 
 async function main() {
@@ -47,6 +52,12 @@ async function main() {
 
   const cwd = process.cwd();
   if (positionals[0] === "logs") return printLastLog(cwd);
+  if (AUTH_COMMANDS.includes(positionals[0]!)) {
+    p.intro(`${pc.bgCyan(pc.black(" deploy "))} ${pc.dim(positionals[0]!)}`);
+    await runAuth(positionals[0]!, positionals.slice(1));
+    p.outro(pc.dim("deploy --help for all commands"));
+    return;
+  }
   if (positionals.length) {
     console.log(`Unknown command: ${positionals.join(" ")}\n${HELP}`);
     process.exitCode = 1;
@@ -107,6 +118,6 @@ main().catch((e) => {
   p.log.error(pc.red(msg));
   if (e instanceof DeployError && e.hint) p.log.message(pc.dim(e.hint));
   else if (!(e instanceof DeployError) && process.env.DEBUG && e instanceof Error) console.error(e.stack);
-  p.outro(pc.red("Deploy failed"));
+  p.outro(pc.red(AUTH_COMMANDS.includes(process.argv[2] ?? "") ? "Nothing was changed" : "Deploy failed"));
   process.exit(1);
 });

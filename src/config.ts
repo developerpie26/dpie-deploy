@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Stack, PackageManager } from "./detect.ts";
 
 export const PROJECT_FILE = "deploy.json";
-export const HOME_DIR = join(homedir(), ".deploy");
+export const HOME_DIR = process.env.DPIE_HOME || join(homedir(), ".deploy");
 export const GLOBAL_FILE = join(HOME_DIR, "config.json");
 export const LOGS_DIR = join(HOME_DIR, "logs");
 
@@ -35,7 +35,7 @@ export interface ProjectConfig {
   target: "vercel" | "server";
   github: { owner: string; repo: string; branch: string };
   env: { enabled: false } | { enabled: true; file: string };
-  vercel?: { projectId?: string; projectName: string; teamId?: string | null; teamSlug?: string | null };
+  vercel?: { /** Vercel username that owns or can see the project. */ account?: string; projectId?: string; projectName: string; teamId?: string | null; teamSlug?: string | null };
   server?: ServerConn & {
     path: string;
     runner: Runner;
@@ -47,9 +47,15 @@ export interface ProjectConfig {
 }
 
 export interface GlobalConfig {
+  /** Default account: used to create new repos. */
   github?: { token: string; user?: string };
+  /** Other accounts, picked automatically for the repos they can push to. */
+  githubAccounts?: { token: string; user: string }[];
   /** source=cli means: re-read the Vercel CLI auth file each run (its tokens expire and get refreshed). */
-  vercel?: { token?: string; source: "manual" | "cli" };
+  vercel?: { token?: string; source: "manual" | "cli"; user?: string };
+  vercelAccounts?: { token?: string; source: "manual" | "cli"; user: string }[];
+  /** Users removed with `deploy logout`: logins found on this machine are ignored for them. */
+  loggedOut?: { github?: string[]; vercel?: string[] };
   servers: ServerConn[];
 }
 

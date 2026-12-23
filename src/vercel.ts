@@ -2,7 +2,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { run, has } from "./exec.ts";
-import { saveGlobal, type GlobalConfig } from "./config.ts";
+import { addAccount, isLoggedOut, sameUser, savedAccounts } from "./accounts.ts";
+import { saveGlobal, type GlobalConfig, type ProjectConfig } from "./config.ts";
+import type { TokenCheck } from "./github.ts";
 import { ask, DeployError, log, spin } from "./ui.ts";
 
 const API = "https://api.vercel.com";
@@ -28,9 +30,15 @@ export class Vercel {
     return { status: res.status, data };
   }
 
-  async user() {
-    const r = await this.req<{ user: { username: string; id: string } }>("/v2/user");
-    return r.status === 200 ? r.data.user : null;
+  /** Who the token belongs to, telling a bad token apart from a network problem. */
+  async check(): Promise<TokenCheck> {
+    try {
+      const r = await this.req<{ user: { username: string } }>("/v2/user");
+      if (r.status === 200) return { state: "ok", user: r.data.user.username };
+      return { state: r.status === 401 || r.status === 403 ? "rejected" : "unreachable" };
+    } catch {
+      return { state: "unreachable" };
+    }
   }
 
   async teams() {
@@ -200,7 +208,7 @@ export function cliCurrentTeam(): string | null {
   return null;
 }
 
-async function tokenFromCli(): Promise<string | null> {
+export async function tokenFromCli(): Promise<string | null> {
   let auth = readCliAuth();
   if (!auth) return null;
   const expMs = auth.expiresAt ? (auth.expiresAt < 1e12 ? auth.expiresAt * 1000 : auth.expiresAt) : null;
@@ -212,45 +220,94 @@ async function tokenFromCli(): Promise<string | null> {
   return auth?.token ?? null;
 }
 
-/** Resolve a working Vercel token: saved → Vercel CLI login → $VERCEL_TOKEN → ask. */
-export async function resolveVercelToken(global: GlobalConfig, opts: { interactive: boolean }): Promise<{ token: string; user: string }> {
-  const check = async (t: string | null | undefined) => (t ? (await new Vercel(t).user())?.username ?? null : null);
+export type VercelAccount = { token: string; user: string };
 
-  if (global.vercel?.source === "manual" && global.vercel.token) {
-    const user = await check(global.vercel.token);
-    if (user) return { token: global.vercel.token, user };
-    log.warn("Saved Vercel token no longer works, looking for another one");
-  }
+/** The account the Vercel CLI is signed in to, if its login works. */
+export async function cliVercelAccount(): Promise<VercelAccount | null> {
+  const token = await tokenFromCli();
+  if (!token) return null;
+  const r = await new Vercel(token).check();
+  return r.state === "ok" ? { token, user: r.user } : null;
+}
 
-  const found = await spin(
-    "Looking for a Vercel token (Vercel CLI, env)",
+/** The account behind $VERCEL_TOKEN, if it is set and works. */
+export async function envVercelAccount(): Promise<VercelAccount | null> {
+  const token = process.env.VERCEL_TOKEN;
+  if (!token) return null;
+  const r = await new Vercel(token).check();
+  return r.state === "ok" ? { token, user: r.user } : null;
+}
+
+/**
+ * Every working Vercel account, the default first: saved ones, then the Vercel CLI login and
+ * $VERCEL_TOKEN (saved when new). Asks for a token when there are none.
+ */
+export async function vercelAccounts(global: GlobalConfig, opts: { interactive: boolean }): Promise<VercelAccount[]> {
+  const before = JSON.stringify(global);
+  let unreachable = false;
+  const accounts = await spin(
+    "Checking Vercel accounts",
     async () => {
-      const cli = await tokenFromCli();
-      const cliUser = await check(cli);
-      if (cli && cliUser) return { token: cli, user: cliUser, source: "cli" as const };
-      const env = process.env.VERCEL_TOKEN;
-      const envUser = await check(env);
-      if (env && envUser) return { token: env, user: envUser, source: "manual" as const };
-      return null;
+      const out: VercelAccount[] = [];
+      const add = (a: VercelAccount) => {
+        if (!isLoggedOut(global, "vercel", a.user) && !out.some((x) => sameUser(x.user, a.user))) out.push(a);
+      };
+      const saved = savedAccounts(global, "vercel");
+      for (const s of saved) {
+        const token = s.source === "cli" ? await tokenFromCli() : s.token;
+        if (!token) continue;
+        const r = await new Vercel(token).check();
+        if (r.state === "unreachable") unreachable = true;
+        if (r.state !== "ok") continue;
+        s.user = r.user; // the CLI may have switched to another login since last time
+        add({ token, user: r.user });
+      }
+      if (!saved.some((s) => s.source === "cli")) {
+        const cli = await cliVercelAccount();
+        if (cli && !isLoggedOut(global, "vercel", cli.user) && !out.some((a) => sameUser(a.user, cli.user))) {
+          addAccount(global, "vercel", { source: "cli", user: cli.user });
+          add(cli);
+        }
+      }
+      const env = await envVercelAccount();
+      if (env && !isLoggedOut(global, "vercel", env.user) && !out.some((a) => sameUser(a.user, env.user))) {
+        addAccount(global, "vercel", { source: "manual", ...env });
+        add(env);
+      }
+      return out;
     },
-    (r) => (r ? `Vercel: signed in as ${r.user} (${r.source === "cli" ? "Vercel CLI login" : "$VERCEL_TOKEN"})` : "No Vercel token found on this machine"),
+    (as) => (as.length ? `Vercel: signed in as ${as.map((a) => a.user).join(", ")}` : "No working Vercel login found"),
   );
-
-  if (found) {
-    global.vercel = found.source === "cli" ? { source: "cli" } : { source: "manual", token: found.token };
-    saveGlobal(global);
-    return found;
+  if (!accounts.length) {
+    if (unreachable) throw new DeployError("Could not reach Vercel", "Check your connection and try again.");
+    if (!opts.interactive) throw new DeployError("No working Vercel token", "Run `deploy login vercel` to add an account.");
+    const a = await askVercelToken();
+    addAccount(global, "vercel", { source: "manual", ...a });
+    accounts.push(a);
   }
+  if (JSON.stringify(global) !== before) saveGlobal(global);
+  return accounts;
+}
 
+/** Ask until Vercel accepts the token. Does not save it. */
+export async function askVercelToken(): Promise<VercelAccount> {
   while (true) {
-    if (!opts.interactive) throw new DeployError("No working Vercel token", "Run `deploy` without -y once to enter it.");
     const token = await ask.secret("Vercel token (create one at https://vercel.com/account/tokens)");
-    const user = await check(token);
-    if (user) {
-      global.vercel = { source: "manual", token };
-      saveGlobal(global);
-      return { token, user };
-    }
-    log.error("That token was rejected by Vercel, try again");
+    const r = await spin("Checking token", () => new Vercel(token).check(), (x) => (x.state === "ok" ? `Token belongs to ${x.user}` : "Token check failed"));
+    if (r.state === "ok") return { token, user: r.user };
+    log.error(r.state === "rejected" ? "That token was rejected by Vercel, try again" : "Could not reach Vercel, try again");
   }
+}
+
+/**
+ * The account to deploy a project with: one that can open the project (the one saved in deploy.json
+ * first), otherwise the saved one, otherwise the default.
+ */
+export async function accountForProject(accounts: VercelAccount[], v: ProjectConfig["vercel"]): Promise<VercelAccount | null> {
+  const ordered = [...accounts].sort((a, b) => Number(sameUser(b.user, v?.account)) - Number(sameUser(a.user, v?.account)));
+  if (v?.projectId) {
+    for (const a of ordered) if (await new Vercel(a.token, v.teamId ?? null).getProject(v.projectId)) return a;
+  }
+  if (v?.account) return ordered.find((a) => sameUser(a.user, v.account)) ?? null;
+  return ordered[0] ?? null;
 }

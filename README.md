@@ -38,6 +38,11 @@ deploy -y           Deploy with saved settings, no questions (auto-commits chang
 deploy --edit       Change saved settings, then deploy
 deploy --reset      Delete deploy.json and set this folder up from scratch
 deploy logs         Print the log of the last deploy of this project
+deploy auth         See your GitHub and Vercel accounts, add, remove or switch them
+deploy auth list    Only show them (no menu)
+deploy auth default [github|vercel] [user]
+deploy login [github|vercel]
+deploy logout [github|vercel] [user]
 deploy --version
 deploy --help
 ```
@@ -49,15 +54,19 @@ Answering `n` at the Y/n opens a menu where you change one part (project, GitHub
 | File | Contents |
 | --- | --- |
 | `./deploy.json` | Everything about this project's deploy: stack, repo, target, server host/user/password or key path, path, port, commands. Tokens are **not** in here. |
-| `~/.deploy/config.json` | GitHub token, Vercel token, and every server you've used (so you can pick it from a list next time). |
+| `~/.deploy/config.json` | GitHub and Vercel accounts, and every server you've used (so you can pick it from a list next time). |
 | `~/.deploy/logs/` | One log file per deploy. |
 
 Why tokens aren't in `deploy.json`: if that file is committed, GitHub's secret scanning finds GitHub/Vercel tokens in it. It then rejects the push or revokes the token, and the deploy breaks.
 
 ### Where tokens come from
 
-- **GitHub**: saved token → `gh auth token` → `git credential fill` → `$GITHUB_TOKEN` / `$GH_TOKEN` → asks you.
-- **Vercel**: saved token → Vercel CLI login (`~/.local/share/com.vercel.cli/auth.json`; refreshed with `vercel whoami` when it expires) → `$VERCEL_TOKEN` → asks you.
+- **GitHub**: saved tokens → `gh auth token` → `git credential fill` → `$GITHUB_TOKEN` / `$GH_TOKEN` → asks you. For an existing repo, the first account that can push to it is used (the repo owner's is tried first) and remembered, so projects from several GitHub accounts work side by side. New repos are created under the default account (`github` in the config).
+- **Vercel**: saved accounts → Vercel CLI login (`~/.local/share/com.vercel.cli/auth.json`; refreshed with `vercel whoami` when it expires) → `$VERCEL_TOKEN` → asks you.
+
+Vercel works the same way: every signed-in account is searched for the project, and the one that has it is saved in `deploy.json` as `vercel.account`.
+
+`deploy logout` makes `deploy` forget an account and ignore it if it is still signed in to `gh`, git or the Vercel CLI. Those logins are not touched. `deploy login` brings it back.
 
 ### Env files
 
@@ -90,6 +99,8 @@ src/
   deploy.ts         the pipeline: tokens → target preflight → commit/push → ship
   detect.ts         stack / package manager detection, default commands and ports
   config.ts         deploy.json and ~/.deploy/config.json
+  auth.ts           deploy auth / login / logout
+  accounts.ts       saved accounts: default, others, logged out
   github.ts git.ts  token discovery, repo creation, commit/push
   vercel.ts         Vercel API + token discovery
   ssh.ts            ssh2 client, ~/.ssh/config hosts, SFTP upload, port check

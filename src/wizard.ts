@@ -1,11 +1,12 @@
 import { basename } from "node:path";
+import { savedAccounts } from "./accounts.ts";
 import { loadGlobal, rememberServer, saveGlobal, type GlobalConfig, type ProjectConfig, type Runner, type ServerConn } from "./config.ts";
 import { defaultCommands, defaultPort, detect, runnersFor, STACK_LABEL, type Detection, type Stack } from "./detect.ts";
 import { askEnv } from "./env.ts";
 import * as git from "./git.ts";
-import { createRepo, httpsRemote, repoExists, resolveGithubToken } from "./github.ts";
+import { accountForRepo, askTokenForRepo, createRepo, httpsRemote, resolveGithubToken } from "./github.ts";
 import { defaultKey, sshConfigHosts } from "./ssh.ts";
-import { cliCurrentTeam, resolveVercelToken, Vercel, type VercelProject } from "./vercel.ts";
+import { cliCurrentTeam, Vercel, vercelAccounts, type VercelAccount, type VercelProject } from "./vercel.ts";
 import { ask, log, p, pc, spin } from "./ui.ts";
 
 type Draft = Partial<ProjectConfig> & { name: string };
@@ -39,7 +40,6 @@ async function projectSection(det: Detection, d: Draft) {
 }
 
 async function githubSection(cwd: string, global: GlobalConfig, d: Draft) {
-  const { token, user } = await resolveGithubToken(global, { interactive: true });
   const branch = "main";
 
   if (!(await git.isRepo(cwd))) {
@@ -62,14 +62,21 @@ async function githubSection(cwd: string, global: GlobalConfig, d: Draft) {
     parsed = repos.find((r) => r.name === pick)!;
   }
   if (parsed) {
-    const p = parsed;
-    const exists = await spin(
+    const { owner, repo, name } = parsed;
+    const account = await spin(
       "Checking GitHub repo",
-      () => repoExists(token, p.owner, p.repo),
-      (ok) => (ok ? `GitHub repo: ${p.owner}/${p.repo} ${pc.dim(`(remote "${p.name}")`)}` : `${p.owner}/${p.repo} not found on GitHub (or this token can't see it)`),
+      () => accountForRepo(global, owner, repo),
+      (a) => (a ? `GitHub repo: ${owner}/${repo} ${pc.dim(`(remote "${name}", signed in as ${a.user})`)}` : `No GitHub account on this machine can push to ${owner}/${repo}, or it doesn't exist`),
     );
-    if (exists) {
-      d.github = { owner: p.owner, repo: p.repo, branch };
+    const useExisting =
+      !!account ||
+      (await ask.select<"token" | "create">("How do you want to continue?", [
+        { value: "token", label: `Enter a token for ${owner}/${repo}`, hint: "the repo exists under another account" },
+        { value: "create", label: "Create a new GitHub repository" },
+      ])) === "token";
+    if (useExisting) {
+      if (!account) await askTokenForRepo(global, owner, repo);
+      d.github = { owner, repo, branch };
       return;
     }
   } else {
@@ -77,8 +84,18 @@ async function githubSection(cwd: string, global: GlobalConfig, d: Draft) {
     if (other) log.warn(`origin points to ${other}, which is not GitHub`);
   }
 
-  const create = await ask.confirm(`Create a GitHub repository for this project under ${user}?`, true);
-  if (!create) throw new Error("A GitHub repository is required to deploy");
+  let { token, user } = await resolveGithubToken(global, { interactive: true });
+  const accounts = savedAccounts(global, "github").filter((a) => a.user) as { token: string; user: string }[];
+  if (accounts.length > 1) {
+    user = await ask.select(
+      "Create the GitHub repository under which account?",
+      accounts.map((a) => ({ value: a.user, label: a.user, hint: a.user === user ? "default" : undefined })),
+      user,
+    );
+    token = accounts.find((a) => a.user === user)!.token;
+  } else if (!(await ask.confirm(`Create a GitHub repository for this project under ${user}?`, true))) {
+    throw new Error("A GitHub repository is required to deploy");
+  }
   const name = await ask.text("Repository name", { initial: parsed?.repo ?? d.name });
   const isPrivate = await ask.confirm("Private repository?", true);
   const repo = await spin(`Creating ${user}/${name}`, () => createRepo(token, name, isPrivate), (r) => `Created github.com/${r.full_name}`);
@@ -89,14 +106,21 @@ async function githubSection(cwd: string, global: GlobalConfig, d: Draft) {
 }
 
 async function vercelSection(global: GlobalConfig, d: Draft) {
-  const { token, user } = await resolveVercelToken(global, { interactive: true });
-  const teams = await new Vercel(token).teams();
-  const slugOf = (teamId: string | null) => teams.find((t) => t.id === teamId)?.slug ?? null;
-  const scopeLabel = (teamId: string | null) => slugOf(teamId) ?? `${user} (personal)`;
+  // Every place a project can live: the teams and the personal scope of each account.
+  type Scope = { account: VercelAccount; teamId: string | null; slug: string | null; name: string };
+  const accounts = await vercelAccounts(global, { interactive: true });
+  const scopes: Scope[] = (
+    await Promise.all(
+      accounts.map(async (account) => [
+        ...(await new Vercel(account.token).teams()).map((t) => ({ account, teamId: t.id, slug: t.slug, name: t.name })),
+        { account, teamId: null, slug: null, name: `${account.user} (personal)` },
+      ]),
+    )
+  ).flat();
+  const scopeLabel = (s: Scope) => (s.slug ? (accounts.length > 1 ? `${s.slug}, via ${s.account.user}` : s.slug) : s.name);
 
-  // Search every scope (teams + personal) before asking anything.
-  type Hit = { project: VercelProject; teamId: string | null; linked: boolean };
-  const scopes: (string | null)[] = [...teams.map((t) => t.id), null];
+  // Search every scope before asking anything.
+  type Hit = { project: VercelProject; scope: Scope; linked: boolean };
   const { owner, repo } = d.github!;
   const hits = await spin(
     "Looking for this project on Vercel",
@@ -105,22 +129,22 @@ async function vercelSection(global: GlobalConfig, d: Draft) {
       const add = (h: Hit) => {
         // On newer accounts "personal" and the default team return the same project; keep the team one.
         const prev = found.get(h.project.id);
-        if (!prev || (prev.teamId === null && h.teamId !== null) || (!prev.linked && h.linked)) found.set(h.project.id, h);
+        if (!prev || (prev.scope.teamId === null && h.scope.teamId !== null) || (!prev.linked && h.linked)) found.set(h.project.id, h);
       };
       await Promise.all(
-        scopes.map(async (teamId) => {
-          const v = new Vercel(token, teamId);
-          for (const project of await v.findProjectsByRepo(owner, repo)) add({ project, teamId, linked: true });
+        scopes.map(async (scope) => {
+          const v = new Vercel(scope.account.token, scope.teamId);
+          for (const project of await v.findProjectsByRepo(owner, repo)) add({ project, scope, linked: true });
         }),
       );
       if (!found.size) {
         // Not connected to GitHub, but maybe it exists under the same name (deployed with the CLI before).
         const names = [...new Set([d.name, repo])];
         await Promise.all(
-          scopes.flatMap((teamId) =>
+          scopes.flatMap((scope) =>
             names.map(async (name) => {
-              const project = await new Vercel(token, teamId).getProject(name);
-              if (project) add({ project, teamId, linked: false });
+              const project = await new Vercel(scope.account.token, scope.teamId).getProject(name);
+              if (project) add({ project, scope, linked: false });
             }),
           ),
         );
@@ -129,7 +153,7 @@ async function vercelSection(global: GlobalConfig, d: Draft) {
     },
     (hs) =>
       hs.length === 1
-        ? `Found Vercel project ${hs[0]!.project.name} ${pc.dim(`(${scopeLabel(hs[0]!.teamId)}${hs[0]!.linked ? "" : ", not connected to GitHub yet, will be connected on deploy"})`)}`
+        ? `Found Vercel project ${hs[0]!.project.name} ${pc.dim(`(${scopeLabel(hs[0]!.scope)}${hs[0]!.linked ? "" : ", not connected to GitHub yet, will be connected on deploy"})`)}`
         : hs.length
           ? `Found ${hs.length} Vercel projects for this repo`
           : "No Vercel project for this repo yet, it will be created on first deploy",
@@ -139,33 +163,32 @@ async function vercelSection(global: GlobalConfig, d: Draft) {
   if (hits.length > 1) {
     const id = await ask.select(
       "Several Vercel projects match this repo. Which one is this?",
-      hits.map((h) => ({ value: h.project.id, label: h.project.name, hint: scopeLabel(h.teamId) })),
+      hits.map((h) => ({ value: h.project.id, label: h.project.name, hint: scopeLabel(h.scope) })),
       hits.find((h) => h.project.id === d.vercel?.projectId)?.project.id,
     );
     hit = hits.find((h) => h.project.id === id)!;
   }
 
-  let teamId: string | null;
-  if (hit) {
-    teamId = hit.teamId;
-  } else if (teams.length) {
+  let scope = hit?.scope ?? scopes[0]!;
+  if (!hit && scopes.length > 1) {
     // Only needed when a new project has to be created.
-    const current = d.vercel?.teamId ?? cliCurrentTeam();
+    const key = (s: Scope) => `${s.account.user}/${s.teamId ?? ""}`;
+    const saved = scopes.find((s) => s.account.user === d.vercel?.account && s.teamId === (d.vercel?.teamId ?? null));
+    const current = saved ?? scopes.find((s) => s.teamId && s.teamId === (d.vercel?.teamId ?? cliCurrentTeam())) ?? scope;
     const choice = await ask.select(
       "Which Vercel scope should the new project be created in?",
-      [...teams.map((t) => ({ value: t.id, label: t.name, hint: t.slug })), { value: "__personal", label: `${user} (personal)` }],
-      current && teams.some((t) => t.id === current) ? current : teams[0]!.id,
+      scopes.map((s) => ({ value: key(s), label: s.name, hint: s.slug ? scopeLabel(s) : undefined })),
+      key(current),
     );
-    teamId = choice === "__personal" ? null : choice;
-  } else {
-    teamId = null;
+    scope = scopes.find((s) => key(s) === choice)!;
   }
 
   d.vercel = {
+    account: scope.account.user,
     projectId: hit?.project.id,
     projectName: hit?.project.name ?? d.vercel?.projectName ?? d.name,
-    teamId,
-    teamSlug: slugOf(teamId),
+    teamId: scope.teamId,
+    teamSlug: scope.slug,
   };
 }
 
@@ -269,7 +292,7 @@ export function summary(cfg: ProjectConfig): string {
     `${k("env")}${cfg.env.enabled ? `${cfg.env.file} ${pc.dim("→ .env")}` : pc.dim("none")}`,
   ];
   if (cfg.target === "vercel" && cfg.vercel) {
-    lines.push(`${k("target")}${pc.cyan("Vercel")}  ${cfg.vercel.projectName}${cfg.vercel.teamSlug ? pc.dim(` (${cfg.vercel.teamSlug})`) : ""}`);
+    lines.push(`${k("target")}${pc.cyan("Vercel")}  ${cfg.vercel.projectName}${cfg.vercel.teamSlug || cfg.vercel.account ? pc.dim(` (${[cfg.vercel.teamSlug, cfg.vercel.account].filter(Boolean).join(" · ")})`) : ""}`);
   } else if (cfg.server) {
     const s = cfg.server;
     lines.push(`${k("target")}${pc.cyan("Server")}  ${s.user}@${s.host}:${s.port} ${pc.dim(`(${s.auth})`)}`);
